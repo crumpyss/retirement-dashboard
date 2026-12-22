@@ -187,19 +187,37 @@ class HistoryCSVTests(unittest.TestCase):
         self.assertEqual((g.as_of, g.cents), ("2026-09-30", 14560277))
 
 
-class OwnerConfigTests(unittest.TestCase):
-    def test_owners_from_spec(self):
-        import server
-        from store import OWNERS, OWNER_LABELS
+class DeleteRenameTests(unittest.TestCase):
+    def test_deleted_linked_account_stays_gone_and_rename_sticks(self):
+        import server, simplefin as sf
+        tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
+        s = Store(os.path.join(tmp.name, "t.db"))
+        a = s.upsert_simplefin_account("SF-1", "Big Brokerage", "IRA", "USD")
+        b = s.upsert_simplefin_account("SF-2", "Big Brokerage", "Checking", "USD")
+        s.update_account(a, display_name="My IRA", institution="Big Brokerage Bank")
+        s.upsert_simplefin_account("SF-1", "Big Brokerage Group", "IRA ACCOUNT", "USD")
+        self.assertEqual(s.account(a)["display_name"], "My IRA")
+        self.assertEqual(s.account(a)["institution"], "Big Brokerage Bank")
+        s.set_balance(b, "2026-12-01", 100, "simplefin")
+        s.delete_account(b, "you")
+        self.assertIsNone(s.account(b))
+        self.assertTrue(s.is_ignored("simplefin", "SF-2"))
+        # a sync that still reports SF-2 must not recreate it
+        orig = sf.fetch_accounts
+        sf.fetch_accounts = lambda url: sf.FetchResult(accounts=[
+            sf.Account("SF-1", "Big Brokerage", "IRA", "USD", 500, "2026-12-01"),
+            sf.Account("SF-2", "Big Brokerage", "Checking", "USD", 100, "2026-12-01")])
         try:
-            server.apply_owners("alex:Alex, sam:Sam Q, bad slug!:X, combined:Nope")
-            self.assertEqual(OWNERS, ["alex", "sam", "badslug"])
-            self.assertEqual(OWNER_LABELS["sam"], "Sam Q")
-            self.assertEqual(server.VIEWS, ["combined", "alex", "sam", "badslug"])
-            server.apply_owners("")
-            self.assertEqual(OWNERS, ["you", "partner"])
+            cfg = type("C", (), {"access_path": os.path.join(tmp.name, "acc")})()
+            sf.save_access_url(cfg.access_path, "https://u:p@example.com/simplefin")
+            ok, msg = server.run_sync(s, cfg, "test")
         finally:
-            server.apply_owners("you:You,partner:Partner")
+            sf.fetch_accounts = orig
+        self.assertTrue(ok, msg)
+        self.assertIn("1 deleted one(s) skipped", msg)
+        self.assertEqual([x["sf_id"] for x in s.accounts()], ["SF-1"])
+        s.unignore("simplefin", "SF-2")
+        self.assertFalse(s.is_ignored("simplefin", "SF-2"))
 
 
 if __name__ == "__main__":

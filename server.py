@@ -98,27 +98,35 @@ class Config:
 
 
 # -- sync -----------------------------------------------------------------
-def run_sync(store: Store, cfg: Config, trigger: str) -> tuple[bool, str]:
+def run_sync(store: Store, cfg: Config, trigger: str, only: str | None = None) -> tuple[bool, str]:
+    """One SimpleFIN sync run."""
     access = simplefin.load_access_url(cfg.access_path)
     if not access:
-        return False, "SimpleFIN isn't connected."
+        return False, "SimpleFIN isn't connected yet."
     run = store.start_sync(trigger)
-    try:
-        res = simplefin.fetch_accounts(access)
-        for a in res.accounts:
-            acct_id = store.upsert_simplefin_account(a.sf_id, a.institution, a.name, a.currency)
-            store.set_balance(acct_id, a.balance_date, a.balance_cents, "simplefin")
-        msg = f"{len(res.accounts)} account(s) updated."
-        if res.messages:
-            msg += " SimpleFIN says: " + " | ".join(res.messages)
-        store.finish_sync(run, True, len(res.accounts), msg)
-        return True, msg
-    except simplefin.SimpleFINError as exc:
-        store.finish_sync(run, False, 0, str(exc))
-        return False, str(exc)
-    except Exception as exc:  # never leave a run open; never log the access URL
-        store.finish_sync(run, False, 0, f"Unexpected error: {type(exc).__name__}")
-        return False, f"Unexpected error: {type(exc).__name__}"
+    ok, seen, parts = True, 0, []
+    if access:
+        try:
+            res = simplefin.fetch_accounts(access)
+            skipped = [a for a in res.accounts if store.is_ignored("simplefin", a.sf_id)]
+            res.accounts = [a for a in res.accounts if not store.is_ignored("simplefin", a.sf_id)]
+            for a in res.accounts:
+                acct_id = store.upsert_simplefin_account(a.sf_id, a.institution, a.name, a.currency)
+                store.set_balance(acct_id, a.balance_date, a.balance_cents, "simplefin")
+            seen += len(res.accounts)
+            msg = f"SimpleFIN: {len(res.accounts)} account(s) updated" + (f", {len(skipped)} deleted one(s) skipped." if skipped else ".")
+            if res.messages:
+                msg += " SimpleFIN says: " + " | ".join(res.messages)
+            parts.append(msg)
+        except simplefin.SimpleFINError as exc:
+            ok = False
+            parts.append(f"SimpleFIN failed: {exc}")
+        except Exception as exc:  # never log the access URL
+            ok = False
+            parts.append(f"SimpleFIN failed: unexpected {type(exc).__name__}")
+    message = " ".join(parts)
+    store.finish_sync(run, ok, seen, message)
+    return ok, message
 
 
 # -- view model -----------------------------------------------------------
@@ -365,12 +373,13 @@ def nice_date(iso: str | None) -> str:
 
 
 def page(title: str, body: str, *, user: auth.User | None, csrf: str, nav: str = "", flash: str = "",
-         flash_kind: str = "info") -> bytes:
+         flash_kind: str = "info", scripts: str = "") -> bytes:
     tabs = "".join(
         f'<a href="/view/{v}" class="tab{" on" if nav == v else ""}">{VIEW_LABELS[v]}</a>' for v in VIEWS)
     tabs += f'<a href="/stats" class="tab{" on" if nav == "stats" else ""}">Stats</a>'
+    tabs += f'<a href="/calc" class="tab{" on" if nav == "calc" else ""}">Calculator</a>'
     tabs += f'<a href="/accounts" class="tab{" on" if nav == "accounts" else ""}">Accounts</a>'
-    tabs += f'<a href="/settings" class="tab{" on" if nav == "settings" else ""}">SimpleFIN</a>'
+    tabs += f'<a href="/settings" class="tab{" on" if nav == "settings" else ""}">Connections</a>'
     who = ""
     if user:
         who = (f'<form method="post" action="/auth/logout" class="who"><span>{esc(user.name)}</span>'
@@ -382,7 +391,7 @@ def page(title: str, body: str, *, user: auth.User | None, csrf: str, nav: str =
 <link rel="icon" href="/static/favicon.svg?v=2" type="image/svg+xml"></head>
 <body><header class="top"><div class="bar"><a href="/" class="brand"><img src="/static/icon.svg" alt="" width="26" height="26">Retirement</a>{who}</div>
 <nav class="tabs">{tabs}</nav></header><main>{fl}{body}</main>
-<script src="/static/app.js" defer></script></body></html>""".encode()
+<script src="/static/app.js" defer></script>{scripts}</body></html>""".encode()
 
 
 def csrf_field(csrf: str) -> str:
@@ -523,6 +532,85 @@ def bar_chart(changes: list[tuple[str, int]], W: int = 720, H: int = 220, cls: s
                          f'{dt.date(int(ym[:4]), int(ym[5:]), 1).strftime("%b %y")}</text>')
     parts.append("</svg>")
     return "".join(parts)
+
+
+def render_calc_page(store: Store, view: str, user, csrf: str) -> bytes:
+    accts = view_accounts(store, view)
+    total = latest_total(store, accts) or 0
+    switch = "".join(f'<a href="/calc?view={v}" class="seg{" on" if v == view else ""}">{VIEW_LABELS[v]}</a>' for v in VIEWS)
+    dollars = f"{total / 100:.0f}"
+    # For "estimated savings": average like-for-like monthly change and the balance it applied to, last 12 months.
+    labels, vals = period_ends(store, accts, "month")
+    pairs = [like_for_like(vals, k - 1, k) for k in range(max(1, len(labels) - 12), len(labels))]
+    pairs = [x for x in pairs if x and x[1] > 0]
+    n_points = len(total_series(store, accts))
+    hist_attrs = ""
+    if len(pairs) >= 6 and n_points >= 6:
+        avg_ch = sum(c for c, _ in pairs) / len(pairs) / 100
+        avg_base = sum(b for _, b in pairs) / len(pairs) / 100
+        hist_attrs = f' data-hist-change="{avg_ch:.0f}" data-hist-base="{avg_base:.0f}" data-hist-months="{len(pairs)}"'
+
+    def num(name, label, value, step="1", unit="", hint="", minv="0", maxv=""):
+        mx = f' max="{maxv}"' if maxv else ""
+        u = f'<span class="unit">{unit}</span>' if unit else ""
+        h = f'<span class="hint">{hint}</span>' if hint else ""
+        return (f'<label>{label}<span class="in-unit"><input type="number" name="{name}" value="{value}" step="{step}" '
+                f'min="{minv}"{mx} inputmode="decimal">{u}</span>{h}</label>')
+
+    body = f"""<h1>Retirement calculator</h1><nav class="segs" aria-label="Whose money">{switch}</nav>
+<div class="calc" id="calc" data-view="{esc(view)}" data-balance="{dollars}"{hist_attrs}>
+<form class="card calc-in" id="calc-form" autocomplete="off">
+<h2>Your numbers</h2>
+<div class="calc-grid">
+{num("balance", "Saved now", dollars, "1000", "$", f"{esc(VIEW_LABELS[view])} total from this page")}
+{num("age", "Age now", "45", "1", "", "the older of you" if view == "combined" else "", "18", "90")}
+{num("retire", "Retire at", "65", "1", "", "", "30", "90")}
+{num("until", "Plan until age", "95", "1", "", "longer is safer", "60", "110")}
+</div>
+<fieldset class="save-mode"><legend>How you save now</legend>
+{'<label class="check"><input type="radio" name="mode" value="hist" checked> From my history</label>' if hist_attrs else ''}
+<label class="check"><input type="radio" name="mode" value="pct"{'' if hist_attrs else ' checked'}> Percent of pay</label>
+<label class="check"><input type="radio" name="mode" value="usd"> Dollars per month</label></fieldset>
+<div class="calc-grid mode-pct">
+{num("salary", "Household pay per year", "120000", "1000", "$", "before tax")}
+{num("youpct", "You put in", "10", "0.5", "% of pay")}
+{num("matchpct", "Employer adds", "4", "0.5", "% of pay", "match + any profit sharing")}
+<div class="derived" id="derived-contrib" aria-live="polite"></div>
+</div>
+<div class="calc-grid mode-usd">
+{num("contrib", "Saving per month", "1500", "50", "$", "you + employer, in today's dollars")}
+</div>
+<div class="hist-est" id="hist-est"></div>
+<div class="calc-grid">
+{num("spend", "Spending in retirement", "6000", "100", "$/mo", "today's dollars")}
+{num("ss", "Social Security", "2500", "100", "$/mo", "your estimate (ssa.gov), today's dollars")}
+{num("ssage", "Social Security from age", "67", "1", "", "", "62", "70")}
+{num("other", "Other income in retirement", "0", "100", "$/mo", "pension, rental… today's dollars")}
+</div>
+<details class="calc-adv"><summary>Market assumptions</summary><div class="calc-grid">
+{num("ret", "Return before retiring", "6.5", "0.1", "%/yr", "average yearly return before inflation")}
+{num("retlate", "Return after retiring", "5", "0.1", "%/yr", "usually lower: safer mix")}
+{num("infl", "Inflation", "2.5", "0.1", "%/yr")}
+{num("vol", "Ups and downs (volatility)", "12", "1", "%", "yearly swing; ~15 stocks-heavy, ~8 balanced")}
+</div></details>
+<p class="calc-actions"><button type="button" class="btn ghost" id="calc-reset">Reset</button>
+<span class="muted small">Your inputs are remembered on this device only.</span></p>
+</form>
+<section class="calc-out" aria-live="polite">
+<div class="verdict" id="calc-verdict"></div>
+<section class="card"><h2>Can you retire at…</h2><p class="muted small">Chance the money lasts to your plan-until age, at your current savings, for each retirement age.</p>
+<div class="ladder" id="calc-ladder"></div></section>
+<div class="stats calc-tiles" id="calc-tiles"></div>
+<section class="card"><div class="chart-head"><h2>Money over time</h2><span class="muted small">today's dollars</span></div>
+<div class="chart calc-chart" id="calc-chart" role="img" aria-label="Projected balance by age: middle outcome with the range between bad and good markets"></div>
+<div class="legend" id="calc-legend"></div></section>
+<section class="card" id="calc-plan"></section>
+</section></div>
+<p class="fine">A planning sketch, not financial advice. Everything is in today's dollars (returns minus inflation). The chance figures come
+from 1,000 simulated markets with random yearly returns around your averages; real markets, taxes, fees and required
+withdrawals aren't modelled. Social Security and spending are treated as rising with inflation.</p>"""
+    return page("Calculator", body, user=user, csrf=csrf, nav="calc",
+                scripts='<script src="/static/calc.js" defer></script>')
 
 
 def render_stats_page(store: Store, view: str, user, csrf: str) -> bytes:
@@ -668,20 +756,48 @@ change in contributions is assumed: it's a ruler, not a forecast.</p>"""
     return page("Stats", body, user=user, csrf=csrf, nav="stats")
 
 
+def delete_prompt(store: Store, acct) -> str:
+    n = len(store.balances(acct["id"]))
+    n_st = len(store.statements(acct["id"]))
+    msg = (f"Delete “{account_label(acct)}” ({acct['institution']})? Its {n} balance{'s' if n != 1 else ''}"
+           + (f" and {n_st} uploaded statement{'s' if n_st != 1 else ''}" if n_st else "") + " will be deleted.")
+    if acct["source"] == "simplefin":
+        msg += (" It won't come back on the next SimpleFIN sync "
+                "(you can undo that on Connections).")
+    return msg + " This can't be undone."
+
+
 def render_accounts(store: Store, user, csrf: str, flash: str = "", flash_kind: str = "info") -> bytes:
     slots = color_slots(store)
-    rows = []
-    for a in store.accounts():
+    accts = store.accounts()
+    rows, del_forms = [], []
+    for i, a in enumerate(accts):
         c, d, _ = latest(store, a["id"])
-        rows.append(f"""<tr class="{'hidden' if a['hidden'] else ''}">
-<td><span class="sw s{slots[a['id']]}" aria-hidden="true"></span><a href="/account/{a['id']}">{esc(account_label(a))}</a>
-<div class="muted">{esc(a['institution'])} · {source_badge(a)}{' · hidden' if a['hidden'] else ''}</div></td>
-<td>{esc(OWNER_LABELS[a['owner']])}</td><td class="num">{fmt_cents(c)}<div class="muted">{nice_date(d)}</div></td></tr>""")
-    table = (f'<table class="accts"><thead><tr><th>Account</th><th>Owner</th><th class="num">Latest</th></tr></thead>'
-             f'<tbody>{"".join(rows)}</tbody></table>') if rows else '<p class="empty">No accounts yet.</p>'
+        opts = "".join(f'<option value="{o}"{" selected" if o == a["owner"] else ""}>{esc(OWNER_LABELS[o])}</option>'
+                       for o in [""] + list(OWNERS))
+        rows.append(f"""<tr class="{'hidden' if a['hidden'] else ''}{' unowned' if not a['owner'] and not a['hidden'] else ''}">
+<td><input type="hidden" name="id_{i}" value="{a['id']}">
+<span class="sw s{slots[a['id']]}" aria-hidden="true"></span><input class="name-in" name="name_{i}" maxlength="120" value="{esc(a['display_name'])}" placeholder="{esc(a['name'])}" aria-label="Name for {esc(a['name'])}">
+<div class="muted">{esc(a['institution'])} · {source_badge(a)} · <a href="/account/{a['id']}">open</a></div></td>
+<td class="m-owner" data-l="Owner"><select name="owner_{i}" aria-label="Owner">{opts}</select></td>
+<td class="ctr m-hide" data-l="Hide"><input type="checkbox" name="hidden_{i}" value="1"{' checked' if a['hidden'] else ''} aria-label="Hide"></td>
+<td class="num m-bal">{fmt_cents(c)}<div class="muted">{nice_date(d)}</div></td>
+<td class="act m-del"><button class="link danger" form="del-{a['id']}" aria-label="Delete {esc(account_label(a))}">Delete</button></td></tr>""")
+        del_forms.append(f'<form id="del-{a["id"]}" method="post" action="/account/{a["id"]}/delete" '
+                         f'data-confirm="{esc(delete_prompt(store, a))}">{csrf_field(csrf)}</form>')
+    unowned = sum(1 for a in accts if not a["owner"] and not a["hidden"])
+    if rows:
+        table = f"""<form method="post" action="/accounts/bulk">{csrf_field(csrf)}<input type="hidden" name="n" value="{len(accts)}">
+<p class="muted">Rename, pick owners and hide non-retirement accounts here, then save once. Names you type stick through every sync;
+leave a name empty to use the institution's own name.{f' <b>{unowned} account(s) still need an owner or Hide.</b>' if unowned else ''}</p>
+<div class="scroll"><table class="accts manage"><thead><tr><th>Account</th><th>Owner</th><th class="ctr">Hide</th><th class="num">Latest</th><th></th></tr></thead>
+<tbody>{''.join(rows)}</tbody></table></div>
+<p class="sticky-save"><button class="btn">Save changes</button></p></form>{''.join(del_forms)}"""
+    else:
+        table = '<p class="empty">No accounts yet.</p>'
     form = f"""<section class="card"><h2>Add a statement-upload account</h2>
-<p class="muted">For accounts SimpleFIN can't reach (some 401(k) recordkeepers don't sync). You'll upload a statement each time it arrives.
-Accounts linked in SimpleFIN Bridge appear here by themselves after the next sync.</p>
+<p class="muted">For accounts SimpleFIN can't reach. You'll upload a statement each time it arrives.
+Linked accounts appear here by themselves after the next sync.</p>
 <form method="post" action="/accounts/new" class="grid">{csrf_field(csrf)}
 <label>Institution<input name="institution" required maxlength="120" placeholder="Plan provider"></label>
 <label>Account name<input name="name" required maxlength="120" placeholder="Company 401(k)"></label>
@@ -696,7 +812,7 @@ def render_account(store: Store, acct, user, csrf: str, flash: str = "", flash_k
     bals = store.balances(aid)
     hist = []
     for b in bals[:400]:
-        src = {"simplefin": "SimpleFIN", "statement": "Statement", "manual": "Typed in"}[b["source"]]
+        src = {"simplefin": "SimpleFIN", "statement": "Statement", "manual": "Typed in"}.get(b["source"], b["source"])
         file_link = (f' · <a href="/statement/{b["statement_id"]}/file" target="_blank" rel="noopener">{esc(b["statement_filename"])}</a>'
                      if b["statement_id"] else "")
         delete = ""
@@ -735,15 +851,26 @@ def render_account(store: Store, acct, user, csrf: str, flash: str = "", flash_k
 <label class="wide">Note (optional)<input name="note" maxlength="500"></label>
 <div><button class="btn">Save balance</button></div></form></details>"""
 
+    merge_html = ""
+    targets = [t for t in store.accounts() if t["source"] == "upload" and t["id"] != aid]
+    if acct["source"] == "simplefin" and targets:
+        opts = "".join(f'<option value="{t["id"]}">{esc(t["institution"])} · {esc(account_label(t))} '
+                       f'({esc(OWNER_LABELS[t["owner"]])})</option>' for t in targets)
+        merge_html = f"""<form method="post" action="/account/{aid}/merge" class="grid merge" data-confirm="Merge into that account? Its statement history is kept and this link takes over its daily balance.">{csrf_field(csrf)}
+<label class="wide">Same account as one you've been uploading statements for?<select name="into">{opts}</select></label>
+<div><button class="btn ghost">Merge into it</button></div></form>
+<p class="muted small">Merging keeps the statement account's history, owner and name, and from then on its balance comes from the link.</p>"""
     settings = f"""<details class="card"{' open' if not acct['owner'] else ''}><summary><h2>Account settings</h2></summary>
 <form method="post" action="/account/{aid}/settings" class="grid">{csrf_field(csrf)}
 <label>Owner{owner_select('owner', acct['owner'])}</label>
-<label>Display name<input name="display_name" maxlength="120" value="{esc(acct['display_name'])}" placeholder="{esc(acct['name'])}"></label>
+<label>Name on this page<input name="display_name" maxlength="120" value="{esc(acct['display_name'])}" placeholder="{esc(acct['name'])}"></label>
 <label>Institution<input name="institution" maxlength="120" value="{esc(acct['institution'])}"></label>
 <label class="check"><input type="checkbox" name="hidden" value="1"{' checked' if acct['hidden'] else ''}> Hide this account (not a retirement account)</label>
 <div><button class="btn">Save</button></div></form>
-{'<p class="muted">Balances for this account come from SimpleFIN once a day. You can still type one in if a sync is stuck.</p>' if not is_upload else ''}
-</details>"""
+{'<p class="muted">Balances for this account come from ' + 'SimpleFIN' + ' once a day. You can still type one in if a sync is stuck.</p>' if not is_upload else ''}
+{merge_html}
+<form method="post" action="/account/{aid}/delete" class="delete-acct" data-confirm="{esc(delete_prompt(store, acct))}">{csrf_field(csrf)}
+<button class="btn ghost danger">Delete this account</button></form></details>"""
 
     head = f"""<h1>{esc(account_label(acct))}</h1>
 <p class="muted">{esc(acct['institution'])} · {source_badge(acct)} · Owner: <b>{esc(OWNER_LABELS[acct['owner']])}</b></p>
@@ -844,7 +971,7 @@ def render_settings(store: Store, cfg: Config, user, csrf: str, flash: str = "",
     if access:
         status = (f'<p>Connected to <b>{esc(simplefin.access_host(access))}</b> with a read-only access token. '
                   f'Balances sync {esc(cfg.sync_time)}. No bank or brokerage password is stored here.</p>'
-                  f'<form method="post" action="/settings/sync" class="inline">{csrf_field(csrf)}<button class="btn">Sync now</button></form> '
+                  
                   f'<form method="post" action="/settings/disconnect" class="inline" data-confirm="Forget the SimpleFIN access token on this server? Also revoke it in SimpleFIN Bridge.">'
                   f'{csrf_field(csrf)}<button class="btn ghost danger">Disconnect</button></form>')
     else:
@@ -862,8 +989,27 @@ Anything Bridge can't reach stays on statement uploads.</li><li>In Bridge, creat
         f'<td>{"✓" if r["ok"] else "✗"}</td><td>{esc(r["message"])}</td></tr>' for r in runs)
     log = (f'<section class="card"><h2>Recent syncs</h2><table class="accts"><thead><tr><th>Started</th><th>By</th>'
            f'<th>OK</th><th>Result</th></tr></thead><tbody>{run_rows}</tbody></table></section>') if runs else ""
-    body = f'<h1>SimpleFIN</h1><section class="card">{status}</section>{connect}{log}'
-    return page("SimpleFIN", body, user=user, csrf=csrf, nav="settings", flash=flash, flash_kind=flash_kind)
+    sync_btn = (f'<form method="post" action="/settings/sync" class="inline">{csrf_field(csrf)}'
+                f'<button class="btn">Sync everything now</button></form>')
+    body = (f'<h1>Connections</h1><p class="muted">Daily balances come from SimpleFIN Bridge. '
+            f'Accounts neither can reach use statement uploads.</p><p>{sync_btn}</p>'
+            f'<h2 class="sec">SimpleFIN</h2><section class="card">{status}</section>{connect}'
+            f'{render_ignored(store, csrf)}{log}')
+    return page("Connections", body, user=user, csrf=csrf, nav="settings", flash=flash, flash_kind=flash_kind)
+
+
+def render_ignored(store: Store, csrf: str) -> str:
+    rows = store.ignored()
+    if not rows:
+        return ""
+    items = "".join(
+        f'<li>{esc(r["label"])} <span class="muted">(deleted '
+        f'{nice_date(r["deleted_at"])})</span> <form method="post" action="/settings/unignore" class="inline">{csrf_field(csrf)}'
+        f'<input type="hidden" name="kind" value="{esc(r["kind"])}"><input type="hidden" name="ext" value="{esc(r["ext_id"])}">'
+        f'<button class="link">Let it come back</button></form></li>' for r in rows)
+    return (f'<details class="card"><summary><h2>Deleted linked accounts ({len(rows)})</h2></summary>'
+            f'<p class="muted">Syncs skip these. "Let it come back" re-adds it on the next sync, starting from that day '
+            f'(its old history was deleted).</p><ul class="files">{items}</ul></details>')
 
 
 # -- HTTP -----------------------------------------------------------------
@@ -1050,6 +1196,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._redirect("/view/combined")
         if len(parts) == 2 and parts[0] == "view" and parts[1] in VIEWS:
             return self._send(200, render_dashboard(app.store, app.cfg, parts[1], user, csrf, flash))
+        if path == "/calc":
+            view = query.get("view", ["combined"])[-1]
+            return self._send(200, render_calc_page(app.store, view if view in VIEWS else "combined", user, csrf))
         if path == "/stats":
             view = query.get("view", ["combined"])[-1]
             return self._send(200, render_stats_page(app.store, view if view in VIEWS else "combined", user, csrf))
@@ -1121,13 +1270,30 @@ class Handler(BaseHTTPRequestHandler):
             aid = s.add_upload_account(inst, name, owner)
             return self._flash_redirect(f"/account/{aid}#upload", "Account added. Upload its latest statement.", "ok")
 
+        if path == "/accounts/bulk":
+            changed = 0
+            for i in range(min(max(_int(fields.get("n")), 0), 2000)):
+                acct = s.account(_int(fields.get(f"id_{i}")))
+                if not acct:
+                    continue
+                owner = fields.get(f"owner_{i}", acct["owner"])
+                owner = owner if owner in OWNERS else ""
+                name = fields.get(f"name_{i}", acct["display_name"]).strip()[:120]
+                hidden = fields.get(f"hidden_{i}") == "1"
+                if (owner, name, int(hidden)) != (acct["owner"], acct["display_name"], acct["hidden"]):
+                    s.update_account(acct["id"], owner=owner, display_name=name, hidden=hidden)
+                    changed += 1
+            return self._flash_redirect("/accounts", f"Saved changes to {changed} account{'s' if changed != 1 else ''}.", "ok")
+        if path == "/settings/unignore":
+            s.unignore(fields.get("kind", ""), fields.get("ext", ""))
+            return self._flash_redirect("/settings", "It will come back on the next sync.", "ok")
         if path == "/settings/connect":
             try:
                 access = simplefin.claim(fields.get("token", ""))
             except simplefin.SimpleFINError as exc:
                 return self._flash_redirect("/settings", str(exc), "err")
             simplefin.save_access_url(app.cfg.access_path, access)
-            ok, msg = run_sync(s, app.cfg, f"connect:{user.username}")
+            ok, msg = run_sync(s, app.cfg, f"connect:{user.username}", only="simplefin")
             return self._flash_redirect("/settings", ("Connected. " if ok else "Connected, but the first sync failed: ") + msg,
                                         "ok" if ok else "warn")
         if path == "/settings/sync":
@@ -1151,6 +1317,24 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(404, b"Not found", "text/plain; charset=utf-8")
             aid = acct["id"]
             back = f"/account/{aid}"
+            if parts[2] == "delete":
+                label = account_label(acct)
+                for fname in s.delete_account(aid, user.username):
+                    try:
+                        os.remove(os.path.join(app.cfg.statements_dir, os.path.basename(fname)))
+                    except FileNotFoundError:
+                        pass
+                return self._flash_redirect("/accounts", f"Deleted “{label}”.", "ok")
+            if parts[2] == "merge":
+                into = s.account(_int(fields.get("into")))
+                if not into:
+                    return self._flash_redirect(back, "Pick the account to merge into.", "err")
+                try:
+                    s.merge_into(aid, into["id"])
+                except ValueError as exc:
+                    return self._flash_redirect(back, f"Not merged: {exc}", "err")
+                return self._flash_redirect(f"/account/{into['id']}", "Merged. History is kept; daily balances now come "
+                                            "from the link.", "ok")
             if parts[2] == "settings":
                 owner = fields.get("owner", "")
                 if owner not in OWNERS:

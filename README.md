@@ -27,6 +27,11 @@ brokerage password.
   milestone on the main page; a separate **Stats** tab adds monthly change bars, a per-account table (30 days,
   3 months, YTD, 1 year), quarter and year tables, who-owns-what and where-it-comes-from splits, and a
   straight-line "if the pace holds" table.
+- **Will we be able to retire?** A **Calculator** tab answers that at your *current* savings rate, in plain words,
+  with a chance for every possible retirement age (details below).
+- **Tidy accounts in one place.** Link everything in Bridge, then on the **Accounts** tab rename accounts, pick owners,
+  hide the checking account you never meant to count, or delete it. Renames survive every sync, and a deleted linked
+  account stays deleted (the next sync skips it; you can let it come back from Connections).
 - **Phone first, dark mode included.** It's the page you check from the couch.
 
 | Statement review | Stats tab | Phone, dark mode |
@@ -87,6 +92,40 @@ otherwise be dated tomorrow and drop out of today's total, which is how I found 
 Python 3 **standard library only** (`http.server`, `sqlite3`, `urllib`), SQLite for storage, `pdftotext` from
 poppler-utils for PDFs, and about 200 lines of vanilla JavaScript for the chart. No framework, no npm, no CDN: the
 page loads nothing from outside your network. Amounts are stored as integer cents.
+
+## The calculator: "can we retire at our current savings rate?"
+
+![Calculator with demo data](docs/calculator.png)
+
+It starts from the real total on the page (per person or combined) and asks for the rest: ages, how much you save now,
+what you'll spend, Social Security. The answer comes first, as a sentence: **"Yes: you can retire at 65"**,
+**"Probably, with some risk"**, or **"Not yet at 65 on your current savings"**, followed by a ladder showing the chance
+of the money lasting for every retirement age from 50 to 75.
+
+- **Your current savings rate, three ways:** percent of pay (salary, your %, your employer's %), dollars per month, or
+  **from your history**: once the page has about six months of balances, it takes the average monthly growth, removes
+  the market growth you'd expect, and treats the rest as what you're saving. If markets fell and the estimate goes
+  negative, it says so instead of pretending.
+- **Today's dollars throughout.** Returns are converted to real returns (minus inflation), so every number reads in
+  today's money, and Social Security and spending rise with inflation automatically.
+- **A chance, not a single line.** 1,000 simulated markets with random yearly returns around your averages give the
+  chance the money lasts, plus a good-to-bad range on the chart. The simulation is seeded, so results don't jitter
+  while you type, and it all runs in the browser.
+- **What would fix it.** If you're short, it works out the three levers that each get you to a 90% chance: the monthly
+  savings needed (and what that is as a percent of pay), the retirement age, or the spending level.
+
+It's a planning sketch: no taxes, fees, required withdrawals or sequence-of-returns modelling beyond the random draws,
+and the page says so.
+
+## Managing accounts
+
+![Accounts tab with demo data](docs/accounts.png)
+
+Linking a whole brokerage login brings in every account behind it, including ones that aren't retirement money. The
+Accounts tab is one table: type a name, pick an owner, tick Hide, save once. Names are stored separately from what the
+institution reports, so syncs never overwrite them. **Delete** removes an account with its history and statements
+after a confirm that names it; for a SimpleFIN account it also records the account id so the next sync skips it.
+A linked account can also be **merged** into a statement account you were already tracking, so its history carries over.
 
 ## Security and privacy
 
@@ -163,6 +202,7 @@ Tests: `python3 -m unittest -v test_retirement.py`.
 ## Limitations
 
 - Bridge sends today's balance only, so history before you connect comes from statements.
+- The calculator is deliberately simple (see above); use it to compare choices, not as a precise forecast.
 - The statement reader is a set of text rules, tuned on typical US 401(k)/IRA statements. Unusual layouts fall
   back to typing the numbers; scanned (image-only) PDFs have no text to read.
 - One currency is assumed (USD formatting).

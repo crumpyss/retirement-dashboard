@@ -79,6 +79,16 @@ CREATE TABLE IF NOT EXISTS balances (
 );
 CREATE INDEX IF NOT EXISTS balances_account_date ON balances(account_id, as_of);
 
+-- Linked accounts the owner deleted: syncs skip them so they don't come back.
+CREATE TABLE IF NOT EXISTS ignored_links (
+    kind          TEXT NOT NULL,            -- 'simplefin'
+    ext_id        TEXT NOT NULL,
+    label         TEXT NOT NULL DEFAULT '',
+    deleted_at    TEXT NOT NULL,
+    deleted_by    TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (kind, ext_id)
+);
+
 CREATE TABLE IF NOT EXISTS sync_runs (
     id            INTEGER PRIMARY KEY,
     started_at    TEXT NOT NULL,
@@ -163,8 +173,10 @@ class Store:
         with self._lock:
             row = self._db.execute("SELECT id FROM accounts WHERE sf_id = ?", (sf_id,)).fetchone()
             if row:
+                # display_name (the rename) is never touched; institution only fills in when empty
                 self._db.execute(
-                    "UPDATE accounts SET institution = ?, name = ?, currency = ? WHERE id = ?",
+                    "UPDATE accounts SET institution = CASE WHEN institution = '' THEN ? ELSE institution END, "
+                    "name = ?, currency = ? WHERE id = ?",
                     (institution[:120], name[:120], currency[:8] or "USD", row["id"]),
                 )
                 return int(row["id"])
@@ -174,6 +186,65 @@ class Store:
                 (sf_id, institution[:120], name[:120], currency[:8] or "USD", now_iso()),
             )
             return int(cur.lastrowid)
+
+    def delete_account(self, account_id: int, by: str = "") -> list[str]:
+        """Delete an account with its balances and statement rows. A linked account is remembered in
+        ignored_links so the next sync doesn't recreate it. Returns statement file names to remove."""
+        with self._lock:
+            a = self._db.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
+            if not a:
+                return []
+            files = [r["stored_name"] for r in
+                     self._db.execute("SELECT stored_name FROM statements WHERE account_id = ?", (account_id,))]
+            label = f"{a['institution']} · {(a['display_name'] or a['name'])}"[:200]
+            self._db.execute("BEGIN")
+            try:
+                for kind, ext in (("simplefin", a["sf_id"]),):
+                    if ext:
+                        self._db.execute("INSERT OR REPLACE INTO ignored_links (kind, ext_id, label, deleted_at, deleted_by) "
+                                         "VALUES (?, ?, ?, ?, ?)", (kind, ext, label, now_iso(), by))
+                self._db.execute("DELETE FROM balances WHERE account_id = ?", (account_id,))
+                self._db.execute("DELETE FROM statements WHERE account_id = ?", (account_id,))
+                self._db.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
+                self._db.execute("COMMIT")
+            except Exception:
+                self._db.execute("ROLLBACK")
+                raise
+            return files
+
+    def is_ignored(self, kind: str, ext_id: str) -> bool:
+        return bool(self._q("SELECT 1 FROM ignored_links WHERE kind = ? AND ext_id = ?", (kind, ext_id)))
+
+    def ignored(self) -> list[sqlite3.Row]:
+        return self._q("SELECT * FROM ignored_links ORDER BY deleted_at DESC")
+
+    def unignore(self, kind: str, ext_id: str) -> None:
+        self._x("DELETE FROM ignored_links WHERE kind = ? AND ext_id = ?", (kind, ext_id))
+
+    def merge_into(self, src_id: int, dst_id: int) -> None:
+        """Fold a newly linked SimpleFIN account into an existing statement account so its
+        history carries over: balances and statements move to dst, dst takes over the link, src goes."""
+        with self._lock:
+            src = self._db.execute("SELECT * FROM accounts WHERE id = ?", (src_id,)).fetchone()
+            dst = self._db.execute("SELECT * FROM accounts WHERE id = ?", (dst_id,)).fetchone()
+            if not src or not dst or src_id == dst_id:
+                raise ValueError("pick two different accounts")
+            if src["source"] != "simplefin" or dst["source"] != "upload":
+                raise ValueError("only a linked account can be merged into a statement account")
+            self._db.execute("BEGIN")
+            try:
+                self._db.execute("UPDATE OR IGNORE balances SET account_id = ? WHERE account_id = ?", (dst_id, src_id))
+                self._db.execute("UPDATE statements SET account_id = ? WHERE account_id = ?", (dst_id, src_id))
+                self._db.execute("UPDATE accounts SET sf_id = NULL WHERE id = ?", (src_id,))
+                self._db.execute(
+                    "UPDATE accounts SET source = ?, sf_id = ?, "
+                    "owner = CASE WHEN owner = '' THEN ? ELSE owner END, hidden = 0 WHERE id = ?",
+                    (src["source"], src["sf_id"], src["owner"], dst_id))
+                self._db.execute("DELETE FROM accounts WHERE id = ?", (src_id,))
+                self._db.execute("COMMIT")
+            except Exception:
+                self._db.execute("ROLLBACK")
+                raise
 
     def update_account(self, account_id: int, *, owner: str | None = None, display_name: str | None = None,
                        institution: str | None = None, hidden: bool | None = None) -> None:
@@ -241,7 +312,7 @@ class Store:
         marks = ",".join("?" * len(account_ids))
         rows = self._q(
             f"SELECT account_id, as_of, cents, source FROM balances WHERE account_id IN ({marks}) "
-            "ORDER BY account_id, as_of, CASE source WHEN 'simplefin' THEN 0 ELSE 1 END",
+            "ORDER BY account_id, as_of, CASE WHEN source = 'simplefin' THEN 0 ELSE 1 END",
             account_ids,
         )
         out: dict[int, dict[str, int]] = {i: {} for i in account_ids}
