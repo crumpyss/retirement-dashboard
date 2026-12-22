@@ -1,0 +1,22 @@
+[Unit]
+Description=Retirement dashboard
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=retirement
+Group=retirement
+WorkingDirectory=/opt/retirement
+ExecStart=/usr/bin/python3 /opt/retirement/server.py
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/opt/retirement/data
+
+[Install]
+WantedBy=multi-user.target

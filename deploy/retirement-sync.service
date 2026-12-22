@@ -1,0 +1,17 @@
+[Unit]
+Description=Retirement page: pull balances from SimpleFIN (read-only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=retirement
+Group=retirement
+WorkingDirectory=/opt/retirement
+ExecStart=/usr/bin/python3 /opt/retirement/server.py sync
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/opt/retirement/data

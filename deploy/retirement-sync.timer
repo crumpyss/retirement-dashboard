@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily SimpleFIN balance pull for the retirement page
+
+[Timer]
+OnCalendar=*-*-* 06:45
+RandomizedDelaySec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
